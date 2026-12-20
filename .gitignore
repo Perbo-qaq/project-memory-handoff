@@ -1,0 +1,10 @@
+.project-memory/
+__pycache__/
+*.py[cod]
+.venv/
+.env
+.env.*
+*.pem
+*.key
+*.log
+.DS_Store
