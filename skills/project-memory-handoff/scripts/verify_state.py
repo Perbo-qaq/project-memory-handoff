@@ -1,5 +1,7 @@
-"""Project memory v2. Python 3.9+. Only 'save' modifies the project."""
+"""Project memory v2. Python 3.9+. Only 'save' or 'rollback' modifies the project."""
 import argparse
+import fnmatch
+from contextlib import contextmanager
 import datetime as dt
 import hashlib
 import json
@@ -84,6 +86,44 @@ def fingerprint(p, force=False):
     return "sha256:" + h.hexdigest()
 
 
+def glob_match(name, pattern):
+    # ** consumes zero or more complete components. Ordinary * stops at /.
+    parts = pattern.split("/")
+    if len(parts) == 1:
+        return fnmatch.fnmatchcase(name.split("/")[-1], pattern)
+    positions = {0}
+    path = name.split("/")
+    for part in parts:
+        if not positions:
+            return False
+        if part == "**":
+            positions = set(range(min(positions), len(path) + 1))
+        else:
+            positions = {i+1 for i in positions if i < len(path) and fnmatch.fnmatchcase(path[i], part)}
+    return len(path) in positions
+
+
+PATTERNS = {
+    "API_KEY": r"\bsk-[A-Za-z0-9_-]{8,}",
+    "GITHUB": r"\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{8,}",
+    "AWS": r"\bAKIA[A-Z0-9]{16}\b",
+    "PRIVATE_KEY": r"BEGIN (?:[A-Z0-9-]+ )*PRIVATE KEY",
+    "LOCAL_PATH": r"(?<![\w:/])(?:[A-Za-z]:[\\/]|\\\\[^\\\s]+\\|/(?:Users|home|root|var|tmp|etc|mnt|opt|srv|data|Volumes|private|usr|workspace)/)",
+}
+
+
+def inspect_drafts(changes):
+    hits = 0
+    for name, data in changes.items():
+        for number, line in enumerate(data.decode("utf-8-sig").splitlines(), 1):
+            for kind, pattern in PATTERNS.items():
+                if re.search(pattern, line):
+                    if hits < 20:
+                        print(f"WARNING {kind} {name}:{number}", file=sys.stderr)
+                    hits += 1
+    return hits
+
+
 def scan(root, config):
     files = {}
     visited = set()
@@ -105,7 +145,7 @@ def scan(root, config):
             for child in p.iterdir():
                 visit(child)
         elif p.is_file():
-            files[name] = fingerprint(p)
+            files[name] = fingerprint(p, any(glob_match(name, pat) for pat in config["critical_globs"]))
             visited.add(p)
         else:
             raise ValueError(f"unavailable or special file {p}")
@@ -137,6 +177,9 @@ def load_json(path):
             any(not isinstance(data["config"].get(k), list) or
                 any(not isinstance(v, str) for v in data["config"][k]) for k in ("critical", "watch"))):
         raise ValueError("invalid baseline schema")
+    patterns = data["config"].setdefault("critical_globs", [])
+    if not isinstance(patterns, list) or not all(isinstance(v, str) for v in patterns):
+        raise ValueError("invalid critical_globs")
     return data
 
 
@@ -221,17 +264,79 @@ def prepare(mem, latest, puts):
     return changes
 
 
-def commit(mem, state, changes, baseline, revision, expected, root, git):
+@contextmanager
+def writer(mem):
+    # Kernel releases this lock even on an abrupt process exit.
     mem.mkdir(exist_ok=True)
-    lock = safe(mem, ".save.lock")
-    try:
-        handle = lock.open("x")
-    except FileExistsError:
-        print("STATUS: BUSY")
-        return 4
-    try:
-        with handle:
-            handle.write(str(os.getpid()))
+    with safe(mem, ".writer").open("a+b") as gate:
+        gate.seek(0)
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(gate.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(gate.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            yield False
+            return
+        flag = safe(mem, ".save.lock")
+        flag.write_text(str(os.getpid()), encoding="ascii")
+        try:
+            yield True
+        finally:
+            flag.unlink(missing_ok=True)
+
+
+def recover(mem, marker):
+    with writer(mem) as acquired:
+        if not acquired:
+            print("STATUS: BUSY")
+            return 4
+        if not marker.exists():
+            print("STATUS: NO_PENDING_TRANSACTION")
+            return 2
+        record = json.loads(marker.read_text(encoding="utf8"))
+        stamp = record["stamp"]
+        if not re.fullmatch(r"\d{8}T\d{12}Z", stamp):
+            raise ValueError("invalid transaction id")
+        restore = []
+        for name, hashes in record["targets"].items():
+            if name not in CORE and not re.fullmatch(
+                    r"state(?:\.[\w.-]+)?\.json|handoffs/(?:LATEST(?:\.[\w.-]+)?|\d{8}_\d{4,6}_[\w-]+)\.md", name):
+                raise ValueError("invalid recovery target")
+            dst = safe(mem, name)
+            before, after = hashes
+            current = dst.read_bytes() if dst.exists() else None
+            digest = sha(current) if current is not None else None
+            if digest == before:
+                continue
+            if digest != after:
+                raise ValueError(f"external edit, rollback refused {name}")
+            original = None
+            if before is not None:
+                original = safe(mem, f"backups/{stamp}/{name}").read_bytes()
+                if sha(original) != before:
+                    raise ValueError(f"damaged backup {name}")
+            restore.append((dst, current, original))
+        for dst, current, original in restore:
+            if original is None:
+                if dst.read_bytes() != current:
+                    raise ValueError("concurrent edit")
+                dst.unlink()
+            else:
+                atomic(dst, original, current)
+        marker.unlink()
+        print("STATUS: ROLLED_BACK", stamp)
+        return 0
+
+
+def commit(mem, state, changes, baseline, revision, expected, root, git):
+    with writer(mem) as acquired:
+        marker = safe(mem, "COMMIT_PENDING")
+        if not acquired or marker.exists():
+            print("STATUS: BUSY")
+            return 4
         if revision() != expected or repo(root) != git:
             print("STATUS: CONFLICT")
             return 4
@@ -249,20 +354,29 @@ def commit(mem, state, changes, baseline, revision, expected, root, git):
         if revision() != expected:
             print("STATUS: CONFLICT")
             return 4
-        # Cooperating writers share the lock. Publish the baseline last.
-        for dst, data in targets.items():
-            atomic(dst, data, prior[dst])
+        manifest = {dst.relative_to(mem).as_posix():
+                    [sha(prior[dst]) if prior[dst] is not None else None, sha(data)]
+                    for dst, data in targets.items()}
+        with tempfile.TemporaryDirectory(prefix=".stage-", dir=mem) as temp:
+            stage = Path(temp)
+            for dst, data in targets.items():
+                atomic(stage / dst.relative_to(mem), data)
+            atomic(marker, encode({"stamp": stamp, "targets": manifest}))
+            for dst in targets:
+                data = (stage / dst.relative_to(mem)).read_bytes()
+                if data != targets[dst]:
+                    raise ValueError("damaged staged file")
+                atomic(dst, data, prior[dst])
+            marker.unlink()
         print("STATUS: SAVED", state.relative_to(root))
         if backup.exists():
             print("BACKUP", backup.relative_to(root))
         return 0
-    finally:
-        lock.unlink(missing_ok=True)
 
 
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("action", choices=["token", "snapshot", "check", "save", "audit"])
+    cli.add_argument("action", choices=["token", "snapshot", "check", "save", "audit", "rollback"])
     cli.add_argument("--root", type=Path, default=Path.cwd())
     cli.add_argument("--lane", help="explicit branch suffix, or '-' for shared LATEST")
     cli.add_argument("--watch", action="append", help="required path(s), comma separated")
@@ -270,8 +384,10 @@ def main():
     cli.add_argument("--expect", help="memory revision from token/check")
     cli.add_argument("--put", action="append", default=[], help="LATEST=external.md or NAME.md=external.md")
     cli.add_argument("--reset-scope", action="store_true", help="clear stored watch/critical before adding")
+    cli.add_argument("--critical-glob", dest="critical_globs", action="append")
+    cli.add_argument("--strict", action="store_true")
     args = cli.parse_args()
-    if args.action != "save" and (args.put or args.expect or args.reset_scope):
+    if args.action != "save" and (args.put or args.expect or args.reset_scope or args.strict):
         cli.error("write options require save")
     if args.action == "save" and not args.expect:
         cli.error("save requires --expect")
@@ -279,6 +395,13 @@ def main():
     if not root.is_dir():
         cli.error("root must be a project directory")
     mem = safe(root, MEM)
+    marker = safe(mem, "COMMIT_PENDING")
+    if args.action == "rollback":
+        return recover(mem, marker)
+    if marker.exists():
+        print("STATUS: COMMIT_PENDING 上次保存可能中断。确认写入已停止后可回滚。")
+        print(f'python -I -X utf8 "{Path(__file__).resolve()}" rollback --root "{root}"')
+        return 4
     git = repo(root)
     lane = args.lane
     if lane is None:
@@ -305,7 +428,7 @@ def main():
                            fingerprint(state, True) if state.exists() else None]))
 
     if safe(mem, ".save.lock").exists():
-        print("STATUS: BUSY")
+        print("STATUS: BUSY (if interrupted before staging, run rollback to clear stale flag)")
         return 4
     if args.action == "audit":
         return audit(mem, latest)
@@ -320,16 +443,23 @@ def main():
     if args.action == "check" and old is None:
         print("STATUS: NO_BASELINE", latest, "TOKEN", rev)
         return 2
-    config = {"watch": [], "critical": []}
+    config = {"watch": [], "critical": [], "critical_globs": []}
     if old and not args.reset_scope:
         config = {key: list(old["config"][key]) for key in config}
     for key in config:
         for arg in getattr(args, key) or []:
             for path in (arg.split(",") if key == "watch" else [arg]):
-                if path not in config[key]:
-                    config[key].append(path)
+                target = key
+                if key == "critical" and any(c in path for c in "*?["):
+                    target = "critical_globs"
+                if target == "critical_globs":
+                    path = path.replace("\\", "/")
+                    if not path or path.startswith("/") or ":" in path or ".." in path.split("/"):
+                        raise ValueError("invalid glob")
+                if path not in config[target]:
+                    config[target].append(path)
     current = {"version": 2, "git": git, "config": config, "docs": docs(), "files": scan(root, config)}
-    if revision() != rev or repo(root) != git or safe(mem, ".save.lock").exists():
+    if revision() != rev or repo(root) != git or marker.exists() or safe(mem, ".save.lock").exists():
         print("STATUS: BUSY_OR_CHANGED")
         return 4
     if args.action == "snapshot":
@@ -337,6 +467,9 @@ def main():
         return 0
     if args.action == "save":
         changes = prepare(mem, latest, args.put)
+        if inspect_drafts(changes) and args.strict:
+            print("STATUS: SENSITIVE_CONTENT")
+            return 5
         for key, data in changes.items():
             if key in CORE + [latest]:
                 current["docs"][key] = "sha256:" + sha(data)
@@ -364,7 +497,7 @@ def main():
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except (OSError, ValueError, subprocess.SubprocessError, RuntimeError, TypeError) as error:
+    except (OSError, ValueError, subprocess.SubprocessError, RuntimeError, TypeError, KeyError, AttributeError) as error:
         print("STATUS: UNVERIFIED", str(error), file=sys.stderr)
         sys.exit(3)
 

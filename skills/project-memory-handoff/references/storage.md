@@ -18,7 +18,10 @@ if ($LASTEXITCODE -eq 0) { python -I -X utf8 $v check --root $r }
 - 日常存盘只传有变化的项，如 `--put "LATEST=$d\latest.md"`。可选 `--put "RUNS.md=$d\runs.md"`、`--put "EVIDENCE.md=$d\evidence.md"`。每项提交完整文件。正式交班同时加 `--put "handoffs/20261220_091530_topic.md=$d\latest.md"` 与追加后的 INDEX，原索引字节及换行必须原样保留。文件名用实际时间，旧短报拒绝重写。
 - 版本号绑定项目路径、Git 分支/提交/暂存、当前记忆正文与独立基线。若工作中发生预期的提交或暂存变化，核对记忆仍一致后按新版本合并。它不锁定工作区。保存会接受当时文件状态，保存前复核 check 中的变化，未知差异先调查，不能靠刷新基线消除警告。完成后再次 check。缺基线时先人工核实项目身份、原交接与当前事实。
 - 多分支可在每条命令加 `--lane featureA` 使用 LATEST.featureA.md 和 state.featureA.json。默认沿用已有分支短报，否则共享 LATEST.md。显式 `--lane -` 选共享。公共文档变化会让其他分支重新核对。
-- 脚本用排他锁协调保存，替换前备份至 .project-memory/backups/UTC时间/，每个文件单独原子替换，最后发布 state.json。多文件不保证整体回滚。冲突时读取差异合并，禁止无条件重试。意外中断先检查写入进程、锁及备份，确认没有活动写入后再按授权恢复。恢复正文可从备份作草稿重存，索引追加纠正行。损坏基线须先单独保留并人工核查后再重建。不要并发使用外部编辑器直接改记忆。
+- 保存先备份到 .project-memory/backups/UTC时间/ 并暂存全部文件，再写入 COMMIT_PENDING，逐个原子替换，最后发布基线并清除标记。普通读取者可能短暂看到部分更改。脚本通过操作系统文件锁协调并发，禁止并发使用外部编辑器直接修改正文。
+- check 提示 COMMIT_PENDING 时，确认写入已停止、项目和备份可信，按用户授权运行 `python -I -X utf8 $v rollback --root $r`。按标记指向的备份恢复原件，移除该次新建且内容未变的文件。外部改动或备份校验失败会停止回滚。恢复中断可重试，完成后再次 check。若只有残留锁，rollback 会清理已失效的标志并返回 NO_PENDING_TRANSACTION。异常终止可能留下 .stage-* 临时目录，避免分享。
+- 对 save 的草稿逐行检查常见密钥、令牌、私钥头和疑似本机路径。默认仅警告类别和行号，仍会写入原文。`--strict` 在命中时返回 5 且不提交。请人工脱敏，扫描不能识别所有格式。
+- save 可重复传 `--critical "*.yaml"` 或 `--critical-glob "cases/**/config.json"`。规则持久化至基线 config.critical_globs。无斜杠时按文件名匹配各层，带斜杠时按项目相对路径匹配，** 跨零到多层，区分大小写，允许暂时无匹配。仅覆盖扫描范围内的普通文件。
 - `snapshot` 只输出当前完整 JSON，不保存。check 最多列 25 个差异，更多时在本地比较基线和 snapshot，避免把全量清单贴入聊天。audit 发现提醒返回 1。
 
 ## 覆盖范围

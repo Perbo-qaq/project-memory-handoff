@@ -1,27 +1,23 @@
+[![CI](https://github.com/Perbo-qaq/project-memory-handoff/actions/workflows/ci.yml/badge.svg)](https://github.com/Perbo-qaq/project-memory-handoff/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
+中文 | [English](README_EN.md)
+
 # Project Memory Handoff
 
 面向长周期研发与科研项目的 Codex 交接技能。当前版本为 **2.0.0**，支持 Git 仓库和普通文件夹。通过 Markdown 保存决策、失败经验与最近进度，用独立快照检查接班时哪些文件已变化。
 
 ## 安装
 
-从仓库根目录把 [技能目录](skills/project-memory-handoff) 复制到 Codex 的 skills 目录。已有同名版本时先检查和备份，以下示例会停止覆盖。
+在仓库根目录运行以下命令。
 
-### Windows PowerShell
-
-```powershell
-$base = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $HOME '.codex' }
-$dst = Join-Path $base 'skills/project-memory-handoff'
-if (Test-Path -LiteralPath $dst) { throw '目标已存在，请先核对版本' }
-New-Item -ItemType Directory -Path (Split-Path -Parent $dst) -Force | Out-Null
-Copy-Item -LiteralPath './skills/project-memory-handoff' -Destination $dst -Recurse
+```bash
+python install.py --dry-run
+python install.py
+python install.py --upgrade
 ```
 
-### Linux / macOS
-
-```sh
-base="${CODEX_HOME:-$HOME/.codex}/skills"
-mkdir -p "$base" && test ! -e "$base/project-memory-handoff" && cp -R skills/project-memory-handoff "$base/"
-```
+首次安装只需第二条。升级会备份现有版本，指定其他技能目录可加 `--target DIR`。
 
 脚本使用 Python 3.9+ 标准库。Git 项目需要 git 命令。安装不会开启后台服务或修改全局规则。
 
@@ -41,8 +37,8 @@ mkdir -p "$base" && test ! -e "$base/project-memory-handoff" && cp -R skills/pro
 
 ## 校验范围与限制
 
-- 不超过 8 MiB 的普通文件按 SHA-256 校验。大文件默认比较大小和修改时间，可用 `--critical` 对重要文件做完整校验。部分缓存目录、链接和历史归档不参与内容校验。
-- 保存会检查版本并加锁。多文件依次替换，中断后可能需要从备份恢复。详情见[保存与恢复](skills/project-memory-handoff/references/storage.md)。
+- 不超过 8 MiB 的普通文件按 SHA-256 校验。大文件默认比较大小和修改时间，可用 `--critical` 对重要文件做完整校验，也可用 `--critical "cases/**/config.json"`。存盘前会检查疑似凭据和本机路径，--strict 会拒绝写入。部分缓存目录、链接和历史归档不参与内容校验。
+- 保存会检查版本并加锁。脚本先暂存整批文件。中断后按 check 提示运行 rollback，可恢复该次事务的备份。详情见[保存与恢复](skills/project-memory-handoff/references/storage.md)。
 - 本机 PID 和 Slurm 作业查询按需调用。远端查询需要预先配置可信 SSH 连接。作业状态和计算质量需分别确认。详见[运行核验](skills/project-memory-handoff/references/runtime.md)。
 - 项目记忆可能包含文件名、实验参数和日志位置。共享前核对内容，避免把私有项目记录、密钥或凭据提交到仓库。
 
@@ -52,4 +48,6 @@ mkdir -p "$base" && test ! -e "$base/project-memory-handoff" && cp -R skills/pro
 python -I -B -X utf8 tests/test_v2.py
 ```
 
-测试使用临时项目，需要 Git。覆盖内容变化、缺失基线、并发写入、历史备份、交接归档、分支记录和本机进程查询。Slurm 测试使用模拟返回值，不连接集群。
+19 项测试使用临时项目，需要 Git。覆盖内容变化、缺失基线、并发写入、历史备份、交接归档、分支记录和本机进程查询。Slurm 测试使用模拟返回值，不连接集群。
+
+[版本记录](CHANGELOG.md) · [MIT 许可证](LICENSE)

@@ -8,7 +8,7 @@ runtime=importlib.util.module_from_spec(spec)
 spec.loader.exec_module(runtime)
 class Test(unittest.TestCase):
     def setUp(self):
-        t=tempfile.TemporaryDirectory(dir=here)
+        t=tempfile.TemporaryDirectory()
         self.addCleanup(t.cleanup)
         self.tmp=Path(t.name)
         self.root=self.tmp/'模拟 Project'
@@ -140,5 +140,88 @@ class Test(unittest.TestCase):
         with self.assertRaises(ValueError):runtime.slurm('13','-abc',mock)
         with self.assertRaises(ValueError):runtime.slurm('12;echo','abc',mock)
         self.assertEqual(len(calls),1)
+    def interrupt(self):
+        self.save()
+        self.old=self.b.read_bytes()
+        self.d.write_bytes(b'updated')
+        code = """
+import runpy,sys,os
+from pathlib import Path
+v=runpy.run_path(sys.argv[1])
+sys.argv=sys.argv[1:]
+original=v['atomic']
+def stop(path,*args):
+    if path.name=='state.json' and (path.parent/'COMMIT_PENDING').exists():
+        os._exit(71)
+    original(path,*args)
+v['main'].__globals__['atomic']=stop
+v['main']()
+"""
+        result=subprocess.run([sys.executable,'-I','-B','-X','utf8','-c',code,scripts/'verify_state.py',
+                               'save','--root',self.root,'--expect',self.call('token'),
+                               '--put','LATEST='+str(self.d),'--put','RUNS.md='+str(self.d)])
+        self.assertEqual(result.returncode,71)
+        self.assertIn('rollback --root',self.call('check',code=4))
+        self.assertEqual(self.l.read_bytes(),b'updated')
+    def test_recovery(self):
+        self.interrupt()
+        self.call('rollback')
+        self.assertEqual(self.b.read_bytes(),self.old)
+        self.assertFalse((self.m/'RUNS.md').exists())
+        self.call('check')
+        self.call('rollback',code=2)
+    def test_external_change_blocks_recovery(self):
+        self.interrupt()
+        self.l.write_bytes(b'external')
+        self.call('rollback',code=3)
+        self.assertEqual(self.l.read_bytes(),b'external')
+        self.assertTrue((self.m/'COMMIT_PENDING').exists())
+    def test_corrupt_backup(self):
+        self.interrupt()
+        next((self.m/'backups').glob('*/handoffs/LATEST.md')).write_bytes(b'corrupt')
+        self.call('rollback',code=3)
+        self.assertEqual(self.l.read_bytes(),b'updated')
+    def test_globs(self):
+        names=['a.yaml','cases/config.json','cases/b/c/config.json','other/config.json']
+        for n in names:
+            p=self.root/n
+            p.parent.mkdir(parents=True,exist_ok=True)
+            with p.open('wb') as fp: fp.truncate(8388609)
+        self.save('--critical','*.yaml','--critical-glob','cases/**/config.json')
+        state=json.loads(self.b.read_bytes())
+        for n in names[:3]: self.assertTrue(state['files'][n].startswith('sha256:'))
+        self.assertTrue(state['files'][names[-1]].startswith('meta:'))
+        self.call('check')
+        p=self.root/names[2]
+        t=p.stat()
+        with p.open('r+b') as f:f.write(b'1')
+        os.utime(p,ns=(t.st_atime_ns,t.st_mtime_ns))
+        self.call('check',code=1)
+    def test_sensitive(self):
+        examples=['sk-'+'a'*32,'ghp_'+'a'*36,'AKIA'+'A'*16,'-----BEGIN RSA PRIVATE KEY-----',
+                  r'C:\Users\example\foo','/home/example/private']
+        self.d.write_text('\n'.join(examples),encoding='utf8')
+        args=['save','--expect',self.call('token'),'--put','LATEST='+str(self.d)]
+        self.assertIn('SENSITIVE_CONTENT',self.call(*args,'--strict',code=5))
+        self.assertFalse(self.m.exists())
+        output=self.call(*args)
+        self.assertEqual(output.count('WARNING'),len(examples))
+        for sample in examples:self.assertNotIn(sample,output)
+        self.call('check')
+    def test_installer(self):
+        target=self.tmp/'custom'/'skills'
+        def install(*args,code=0):
+            r=subprocess.run([sys.executable,'-I','-B','-X','utf8',here.parent/'install.py',
+                              '--target',target,*args],capture_output=True)
+            self.assertEqual(r.returncode,code,r.stderr)
+        install('--dry-run')
+        self.assertFalse(target.exists())
+        install()
+        f=target/'project-memory-handoff'/'SKILL.md'
+        f.write_bytes(b'old')
+        install(code=2)
+        install('--upgrade')
+        self.assertEqual(f.read_bytes(),(skill/'SKILL.md').read_bytes())
+        self.assertEqual(next((target.parent/'.skill-backups').glob('*/SKILL.md')).read_bytes(),b'old')
 if __name__=='__main__':unittest.main(verbosity=2)
 
