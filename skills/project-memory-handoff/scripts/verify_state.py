@@ -1,4 +1,4 @@
-"""Project memory v2. Python 3.9+. Only 'save' or 'rollback' modifies the project."""
+"""Project memory v2. Python 3.9+. Only save, rollback and relay transitions modify project memory."""
 import argparse
 import fnmatch
 from contextlib import contextmanager
@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import stat
 import subprocess
 import sys
@@ -391,7 +392,7 @@ def recover(mem, marker):
             raise ValueError("invalid transaction id")
         restore = []
         for name, hashes in record["targets"].items():
-            if name not in CORE and not re.fullmatch(
+            if name not in CORE + [RELAY] and not re.fullmatch(
                     r"state(?:\.[\w.-]+)?\.json|handoffs/(?:LATEST(?:\.[\w.-]+)?|\d{8}_\d{4,6}_[\w-]+)\.md", name):
                 raise ValueError("invalid recovery target")
             dst = safe(mem, name)
@@ -420,7 +421,7 @@ def recover(mem, marker):
         return 0
 
 
-def commit(mem, state, changes, baseline, revision, expected, root, git):
+def commit(mem, state, changes, baseline, revision, expected, root, git, on_success=None):
     with writer(mem) as acquired:
         marker = safe(mem, "COMMIT_PENDING")
         if not acquired or marker.exists():
@@ -432,7 +433,8 @@ def commit(mem, state, changes, baseline, revision, expected, root, git):
         targets = {safe(mem, k): v for k, v in changes.items()}
         if any(dst.name[:1].isdigit() and dst.exists() for dst in targets):
             raise ValueError("archive already exists")
-        targets[state] = encode(baseline) + b"\n"
+        if baseline is not None:
+            targets[state] = encode(baseline) + b"\n"
         stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
         backup = safe(mem, "backups/" + stamp)
         prior = {}
@@ -457,9 +459,11 @@ def commit(mem, state, changes, baseline, revision, expected, root, git):
                     raise ValueError("damaged staged file")
                 atomic(dst, data, prior[dst])
             marker.unlink()
-        print("STATUS: SAVED", state.relative_to(root))
+        print("STATUS: SAVED", state.relative_to(root) if baseline is not None else RELAY)
         if backup.exists():
             print("BACKUP", backup.relative_to(root))
+        if on_success:
+            on_success()
         return 0
 
 
@@ -540,9 +544,154 @@ def recall(root, mem, latest, query, state, section=None):
 
 
 
+# One cooperative relay per project. The reservation spans tool calls.
+RELAY = "RELAY.json"
+LIVE = {"READY", "RUNNING", "BLOCKED"}
+
+
+def relay_read(path):
+    if not path.exists():
+        return None
+    r = json.loads(path.read_bytes())
+    if not isinstance(r, dict) or r.get("version") != 1:
+        raise ValueError("unknown relay format")
+    names = r["order"]
+    if not (isinstance(names, list) and 2 <= len(names) <= 64
+            and all(isinstance(n, str) and re.fullmatch(r"[\w-]{1,48}", n) for n in names)
+            and len(set(names)) == len(names)
+            and isinstance(r["index"], int) and 0 <= r["index"] < len(names)
+            and r["phase"] in LIVE | {"DONE", "CANCELLED"}
+            and (r["phase"] == "RUNNING") == bool(r.get("holder"))
+            and isinstance(r["task"], str) and r["task"].strip()
+            and re.fullmatch(r"[a-zA-Z0-9._-]{1,160}", r["lane"])
+            and (not r.get("last") or re.fullmatch(r"\d{8}_\d{6}_relay_[0-9a-f]{16}_\d{2}\.md", r["last"]))
+            and re.fullmatch(r"[0-9a-f]{16}", r["id"])):
+        raise ValueError("invalid relay state")
+    return r
+
+
+def relay_show(r):
+    if not r:
+        print("RELAY NONE")
+        return
+    view = {k: v for k, v in r.items() if k != "holder"}
+    view["agent"] = r["order"][r["index"]] if r["phase"] in LIVE else None
+    print("RELAY", json.dumps(view, ensure_ascii=False))
+
+
+def relay_options(cli, args):
+    op = args.operation
+    required = {
+        "status": set(), "start": {"order", "task"}, "claim": {"agent"},
+        "pass": {"agent", "ticket", "result", "evidence"},
+        "block": {"agent", "reason"}, "resume": {"agent"}, "cancel": {"reason"},
+    }
+    options = set().union(*required.values(), {"next"})
+    provided = {k for k in options if getattr(args, k) is not None}
+    if args.action != "relay":
+        if op or provided:
+            cli.error("relay options require relay")
+        return
+    if op not in required:
+        cli.error("choose relay " + "/".join(required))
+    allowed = required[op] | ({"next"} if op == "pass" else set())
+    if not required[op] <= provided <= allowed:
+        cli.error(f"relay {op} requires {sorted(required[op])}, accepts {sorted(allowed)}")
+    if (op != "status") != bool(args.expect):
+        cli.error("relay writes require --expect; status is read-only")
+    if args.put and op != "pass":
+        cli.error("--put requires relay pass")
+    if args.reset_scope or args.allow_paths or args.watch or args.critical or args.critical_globs:
+        cli.error("cannot change scan scope or relax screening during a relay")
+    for name in provided:
+        text = getattr(args, name)
+        if not text.strip() or len(text) > 2048 or len(text.splitlines()) != 1 or not text.isprintable():
+            cli.error(f"--{name} must be a single nonempty line of up to 2048 characters")
+
+
+def relay_plan(args, prior, lane, latest, mem):
+    """Return a proposed transition. Caller rechecks revisions under writer lock."""
+    op = args.operation
+    now = dt.datetime.now(dt.timezone.utc)
+    stamp = now.isoformat(timespec="microseconds")
+    live = prior and prior["phase"] in LIVE
+    updates = {}
+    ticket = None
+    if op == "start":
+        if live:
+            raise RelayConflict("queue already active")
+        order = [n.strip() for n in args.order.split(",")]
+        if not (2 <= len(order) <= 64 and len(set(order)) == len(order)
+                and all(re.fullmatch(r"[\w-]{1,48}", n) for n in order)):
+            raise ValueError("use 2-64 distinct comma-separated step IDs (letters, digits, _ or -)")
+        r = dict(version=1, id=secrets.token_hex(8), order=order, index=0, phase="READY",
+                 task=args.task, lane=lane, created=stamp)
+    else:
+        if not live or prior["lane"] != lane:
+            raise RelayConflict("no active relay for this lane")
+        r = prior.copy()
+        i = r["index"]
+        agent = r["order"][i]
+        if op != "cancel" and args.agent != agent:
+            raise RelayConflict("out of turn")
+        if op == "cancel":
+            r.update(phase="CANCELLED", reason=args.reason)
+            r.pop("holder", None)
+        elif op in ("claim", "resume"):
+            wanted = "READY" if op == "claim" else "BLOCKED"
+            if prior["phase"] != wanted:
+                raise RelayConflict("expected " + wanted)
+            ticket = secrets.token_hex(16)
+            r.update(phase="RUNNING", holder=sha(ticket.encode()))
+        elif prior["phase"] != "RUNNING":
+            raise RelayConflict("no running agent")
+        elif op == "block":
+            r.update(phase="BLOCKED", reason=args.reason)
+            r.pop("holder")
+        elif op == "pass":
+            if sha(args.ticket.encode()) != r["holder"]:
+                raise RelayConflict("wrong or expired claim ticket")
+            following = r["order"][i + 1:i + 2]
+            if bool(following) != bool(args.next):
+                raise ValueError("supply --next for a successor only; omit it on the last step")
+            updates = prepare(mem, latest, args.put)
+            if not set(updates) <= set(CORE) - {"handoffs/INDEX.md"}:
+                raise ValueError("relay owns LATEST, archive and INDEX")
+            name = now.strftime("%Y%m%d_%H%M%S") + f'_relay_{r["id"]}_{i+1:02}.md'
+            successor = following[0] if following else "DONE"
+            brief = [f'# {agent} → {successor} · {i+1}/{len(r["order"])}', '',
+                     f'{stamp} · {r["id"]} · lane {lane}', '',
+                     f'任务范围：{r["task"]}', f'本步成果：{args.result}', f'验证依据：{args.evidence}']
+            if r.get("last"):
+                brief.append(f'上一份交接：[记录]({r["last"]})')
+            if r.get("reason"):
+                brief.append(f'曾阻塞：{r["reason"]}')
+            if following:
+                brief.append(f'下一步（不新增授权）：{args.next}')
+            updates[latest] = updates["handoffs/" + name] = ("\n\n".join(x for x in brief if x) + "\n").encode()
+            index = safe(mem, "handoffs/INDEX.md")
+            prefix = index.read_bytes() if index.exists() else "# 交接索引\n\n| 时间 | 主题 | 产出 | 交接 | 状态 |\n|---|---|---|---|---|\n".encode()
+            summary = args.result[:100].replace("|", "｜")
+            if not prefix.endswith(b"\n"):
+                prefix += b"\n"
+            row = f'| {stamp} | {agent} | {summary} | [relay]({name}) | {successor} |\n'
+            updates["handoffs/INDEX.md"] = prefix + row.encode()
+            r.pop("holder")
+            r.pop("reason", None)
+            r.update(last=name, next=args.next, phase="READY" if following else "DONE",
+                     index=i + int(bool(following)))
+    r["updated"] = stamp
+    updates[RELAY] = encode(r) + b"\n"
+    return r, updates, ticket
+
+
+class RelayConflict(Exception):
+    pass
+
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("action", choices=["recall", "token", "snapshot", "check", "save", "audit", "rollback", "draft"])
+    cli.add_argument("action", choices=["relay", "recall", "token", "snapshot", "check", "save", "audit", "rollback", "draft"])
     cli.add_argument("--root", type=Path, default=Path.cwd())
     cli.add_argument("--lane", help="explicit branch suffix, or '-' for shared LATEST")
     cli.add_argument("--watch", action="append", help="required path(s), comma separated")
@@ -559,12 +708,22 @@ def main():
     cli.add_argument("--research", action="store_true", help="also draft RUNS.md in init or structure")
     cli.add_argument("--query", help="recall only, space-separated alternatives")
     cli.add_argument("--section", choices=sorted(SECTIONS), help="limit recall to one long-term file")
+    cli.add_argument("operation", nargs="?", help="relay: status/start/claim/pass/block/resume/cancel")
+    relay_cli = cli.add_argument_group("serial handoff (relay)")
+    for field, desc in {
+        "order": "start: comma-separated step IDs", "agent": "current step ID",
+        "ticket": "pass: ticket issued by claim or resume", "task": "start: scope and acceptance criteria",
+        "result": "pass: result summary", "evidence": "pass: checks and source references",
+        "next": "pass: next assignment (omit on last step)", "reason": "block/cancel: reason",
+    }.items():
+        relay_cli.add_argument("--" + field, help=desc)
     args = cli.parse_args()
+    relay_options(cli, args)
     if args.section and args.action != "recall":
         cli.error("--section requires recall")
     if (args.action == "recall") != (args.query is not None):
         cli.error("recall requires --query and only recall accepts it")
-    if args.action != "save" and (args.put or args.expect or args.reset_scope or args.strict or args.allow_paths):
+    if args.action not in ("save", "relay") and (args.put or args.expect or args.reset_scope or args.strict or args.allow_paths):
         cli.error("write options require save")
     if args.action == "save" and not args.expect:
         cli.error("save requires --expect")
@@ -594,6 +753,8 @@ def main():
     latest = f"handoffs/LATEST{suffix}.md"
     state = safe(mem, f"state{suffix}.json")
 
+    relay_path = safe(mem, RELAY)
+
     def docs():
         result = {}
         for key in CORE + [latest]:
@@ -603,8 +764,10 @@ def main():
         return result
 
     def revision():
-        return sha(encode([str(root), latest, git, docs(),
-                           fingerprint(state, True) if state.exists() else None]))
+        parts = [str(root), latest, git, docs(), fingerprint(state, True) if state.exists() else None]
+        if relay_path.exists():
+            parts.append(fingerprint(safe(mem, RELAY), True))
+        return sha(encode(parts))
 
     if safe(mem, ".save.lock").exists():
         print("STATUS: BUSY (if interrupted before staging, run rollback to clear stale flag)")
@@ -614,15 +777,54 @@ def main():
     if args.action == "audit":
         return audit(mem, latest)
     rev = revision()
+    prior = relay_read(relay_path)
+    if prior and args.action == "check":
+        relay_show(prior)
+    if args.operation == "status":
+        if rev != revision() or marker.exists() or safe(mem, ".save.lock").exists():
+            print("STATUS: BUSY_OR_CHANGED")
+            return 4
+        relay_show(prior)
+        print("LATEST", latest, "TOKEN", rev)
+        return 0
+    if args.action in ("save", "draft") and prior and prior["phase"] in LIVE:
+        print("STATUS: RELAY_ACTIVE use relay pass on the reserved lane")
+        return 4
     if args.action == "draft":
         return generate_drafts(root, args.out, latest, rev, git, mode=args.mode, topic=args.topic, research=args.research)
     if args.action == "token":
         print(rev)
         return 0
-    if args.action == "save" and args.expect != rev:
+    if args.action in ("save", "relay") and args.expect != rev:
         print("STATUS: CONFLICT")
         return 4
+    if args.action == "relay":
+        try:
+            proposed, updates, ticket = relay_plan(args, prior, lane, latest, mem)
+        except RelayConflict as error:
+            print("STATUS: RELAY_CONFLICT", error)
+            return 4
+        # The index prefix is immutable. Old entries must not block publication
+        # of a new, screened result already included in the handoff.
+        if any(inspect_drafts({k: v for k, v in updates.items() if k != "handoffs/INDEX.md"})):
+            print("STATUS: SENSITIVE_CONTENT")
+            return 5
+
+        def finish(baseline=None):
+            def report():
+                relay_show(proposed)
+                if ticket:
+                    print("TICKET", ticket)
+                print("TOKEN", revision())
+            return commit(mem, state, updates, baseline, revision, rev, root, git, report)
+
+        if args.operation in ("block", "resume", "cancel"):
+            return finish()
     old = load_json(state)
+    if args.action == "relay":
+        if not old or latest not in old["docs"]:
+            print("STATUS: NO_BASELINE initialize project first")
+            return 2
     if args.action == "check":
         print("LONG_TERM", *[name + ("=present" if safe(mem, name).is_file() else "=absent")
                               for name in SECTIONS.values()])
@@ -651,6 +853,16 @@ def main():
     if revision() != rev or repo(root) != git or marker.exists() or safe(mem, ".save.lock").exists():
         print("STATUS: BUSY_OR_CHANGED")
         return 4
+    if args.operation in ("start", "claim"):
+        if any(old[k] != current[k] for k in ("docs", "files", "config", "git")):
+            print("STATUS: DRIFT review changes before starting or claiming; no baseline was changed")
+            return 1
+        return finish()
+    if args.operation == "pass":
+        for key, data in updates.items():
+            if key in CORE + [latest]:
+                current["docs"][key] = "sha256:" + sha(data)
+        return finish(current)
     if args.action == "snapshot":
         print(encode(current).decode("utf-8"))
         return 0

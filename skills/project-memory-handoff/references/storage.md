@@ -1,5 +1,7 @@
 # 保存与恢复
 
+若 relay status 显示活动队列，请按[串行接力](relay.md)使用 relay pass。下文普通 save 示例只适用于没有活动队列时。RELAY.json 参与版本校验和事务恢复，block、resume、cancel 不会接纳工作区改动。
+
 在项目外运行。以下为 PowerShell 示例，替换路径。草稿和工具应放在项目目录之外。以下命令不依赖全局规则。
 
 ```powershell

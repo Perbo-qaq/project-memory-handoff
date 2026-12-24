@@ -25,6 +25,12 @@ Use the second command for a first install. Upgrade backs up the previous copy u
 
 Invoke `$project-memory-handoff` in Codex and specify the actual project directory. Ask to initialize memory, save progress, write a handoff, resume, or audit records. Ask Codex to organize existing records into BACKGROUND.md, PLAN.md, EVIDENCE.md and DECISIONS.md. MEMORY.md indexes the project, handoffs/LATEST.md records recent progress, and RUNS.md optionally tracks experiments. Keep project records private.
 
+## Serial handoffs across agents
+
+Ask Codex to run implementation, review and delivery in order. Each agent claims one step, checks the previous work, and passes a result, evidence and next action to its successor. A blocked step stays with its owner until explicitly resumed. Publishing a handoff updates the queue, brief, archive, index and baseline in one recoverable transaction.
+
+All participants must share a working directory and use a relay-aware version. This opt-in workflow does not launch agents or prevent direct edits. See the [CLI walkthrough](skills/project-memory-handoff/references/relay.md).
+
 ## Checks and recovery
 
 - Files up to 8 MiB are hashed. Larger files use size and modification time unless selected by `--critical` or `--critical-glob "cases/**/config.json"`. Caches, links and historical backups are outside normal coverage.
