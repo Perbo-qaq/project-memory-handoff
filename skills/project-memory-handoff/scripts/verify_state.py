@@ -16,7 +16,9 @@ import time
 
 LIMIT = 8 * 1024 * 1024
 SKIP = {".git", ".venv", "venv", "__pycache__", "node_modules", ".pytest_cache", ".mypy_cache"}
-CORE = ["MEMORY.md", "PITFALLS.md", "RUNS.md", "EVIDENCE.md", "handoffs/INDEX.md"]
+SECTIONS = {"background": "BACKGROUND.md", "plan": "PLAN.md",
+            "results": "EVIDENCE.md", "decisions": "DECISIONS.md"}
+CORE = ["MEMORY.md", *SECTIONS.values(), "PITFALLS.md", "RUNS.md", "handoffs/INDEX.md"]
 MEM = ".project-memory"
 
 
@@ -103,25 +105,104 @@ def glob_match(name, pattern):
     return len(path) in positions
 
 
-PATTERNS = {
+SECRET_PATTERNS = {
     "API_KEY": r"\bsk-[A-Za-z0-9_-]{8,}",
     "GITHUB": r"\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{8,}",
     "AWS": r"\bAKIA[A-Z0-9]{16}\b",
     "PRIVATE_KEY": r"BEGIN (?:[A-Z0-9-]+ )*PRIVATE KEY",
+}
+PATH_PATTERNS = {
     "LOCAL_PATH": r"(?<![\w:/])(?:[A-Za-z]:[\\/]|\\\\[^\\\s]+\\|/(?:Users|home|root|var|tmp|etc|mnt|opt|srv|data|Volumes|private|usr|workspace)/)",
 }
 
 
-def inspect_drafts(changes):
-    hits = 0
+def inspect_drafts(changes, allow_paths=False):
+    secret_hits = 0
+    path_hits = 0
+    shown = 0
     for name, data in changes.items():
         for number, line in enumerate(data.decode("utf-8-sig").splitlines(), 1):
-            for kind, pattern in PATTERNS.items():
+            for kind, pattern in SECRET_PATTERNS.items():
                 if re.search(pattern, line):
-                    if hits < 20:
+                    if shown < 20:
                         print(f"WARNING {kind} {name}:{number}", file=sys.stderr)
-                    hits += 1
-    return hits
+                        shown += 1
+                    secret_hits += 1
+            if not allow_paths:
+                for kind, pattern in PATH_PATTERNS.items():
+                    if re.search(pattern, line):
+                        if shown < 20:
+                            print(f"WARNING {kind} {name}:{number}", file=sys.stderr)
+                            shown += 1
+                        path_hits += 1
+    return secret_hits, path_hits
+
+
+def generate_drafts(root, out_dir, latest, rev, git, mode="init", topic="handoff", research=False):
+    out = out_dir.resolve()
+    try:
+        out.relative_to(root)
+    except ValueError:
+        pass
+    else:
+        raise ValueError("draft output directory must be outside project root")
+
+    skill_dir = Path(__file__).resolve().parents[1]
+    tmpl_dir = skill_dir / "templates"
+    out.mkdir(parents=True, exist_ok=True)
+    stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+    safe_topic = re.sub(r"[^\w-]+", "_", topic).strip("_") or "handoff"
+
+    # Existing long-term files are the source for edits. Never regenerate over them.
+    keys = [] if mode == "structure" else ["LATEST"]
+    if mode in ("init", "structure"):
+        keys.extend(["MEMORY.md", *SECTIONS.values()])
+        if mode == "init":
+            keys.extend(["PITFALLS.md", "handoffs/INDEX.md"])
+        if research:
+            keys.append("RUNS.md")
+    mem = safe(root, MEM)
+    if mode == "structure" and not safe(mem, latest).is_file():
+        raise ValueError("structure needs an existing LATEST; use init for a new project")
+    written = []
+    puts = []
+    for put_key in keys:
+        name = Path(put_key).stem
+        tmpl = tmpl_dir / (("HANDOFF" if put_key == "LATEST" else name) + ".template.md")
+        target = out / (name.lower() + ".md")
+        existing = safe(mem, latest if put_key == "LATEST" else put_key)
+        if existing.is_file() and mode != "handoff":
+            data = existing.read_bytes()
+        else:
+            data = tmpl.read_bytes()
+        with target.open("xb") as stream:
+            stream.write(data)
+        written.append(str(target))
+        puts.append(f'--put "{put_key}={target}"')
+
+    if mode == "handoff":
+        archive_rel = f"handoffs/{stamp}_{safe_topic}.md"
+        puts.append(f'--put "{archive_rel}={out / "latest.md"}"')
+
+        index = safe(mem, "handoffs/INDEX.md")
+        index_draft = out / "index.md"
+        with index_draft.open("xb") as stream:
+            stream.write(index.read_bytes() if index.is_file() else (tmpl_dir / "INDEX.template.md").read_bytes())
+        written.append(str(index_draft))
+        print("APPEND_INDEX_ROW", archive_rel, "to", index_draft)
+        puts.append(f'--put "handoffs/INDEX.md={index_draft}"')
+
+    print(f"DRAFT_DIR {out}")
+    print(f"TOKEN {rev}")
+    print(f"LATEST {latest}")
+    for path in written:
+        print(f"WROTE {path}")
+    if latest != "handoffs/LATEST.md":
+        branch_opt = " --lane " + latest[len("handoffs/LATEST."):-3]
+    else:
+        branch_opt = " --lane -"
+    print(f'NEXT python -I -X utf8 "{Path(__file__).resolve()}" save --root "{root}"{branch_opt} --strict --expect {rev} ' + " ".join(puts))
+    return 0
 
 
 def scan(root, config):
@@ -214,14 +295,22 @@ def atomic(path, content, previous=None):
 
 def audit(mem, latest):
     alerts = 0
+    structured = any(safe(mem, name).exists() for name in SECTIONS.values() if name != "EVIDENCE.md")
     for name in [*CORE, latest]:
         p = safe(mem, name)
         if not p.exists():
-            if name in ("MEMORY.md", "PITFALLS.md", latest, "handoffs/INDEX.md"):
+            if name in ("MEMORY.md", "PITFALLS.md", latest, "handoffs/INDEX.md") or (
+                    structured and name in SECTIONS.values()):
                 print("MISSING", name)
                 alerts += 1
             continue
         lines = p.read_text(encoding="utf-8-sig").splitlines()
+        template = Path(__file__).resolve().parents[1] / "templates" / (p.stem + ".template.md")
+        if name in SECTIONS.values() and (
+                not any(line.strip() and not line.startswith("#") for line in lines) or
+                (template.is_file() and lines == template.read_text(encoding="utf-8-sig").splitlines())):
+            print("EMPTY", name)
+            alerts += 1
         limit = {"MEMORY.md": 120, latest: 100}.get(name)
         if limit and len(lines) > limit:
             print("OVER_BUDGET", name, len(lines))
@@ -374,9 +463,86 @@ def commit(mem, state, changes, baseline, revision, expected, root, git):
         return 0
 
 
+# Read-only lookup. Never use a stored path to open project artifacts.
+def recall(root, mem, latest, query, state, section=None):
+    terms = set(query.casefold().split())
+    if not terms:
+        raise ValueError("empty recall query")
+    groups = [
+        ("网格无关性 网格独立性 网格敏感性 grid-independence mesh-independence gci"),
+        ("时间步无关性 时间步长无关性 时间步独立性 时间步敏感性 timestep-independence"),
+    ]
+    if terms.intersection({"无关性", "独立性", "irrelevance"}):
+        terms.update(["无关性", "独立性", "irrelevance", "网格/时间步"])
+    for group in groups:
+        if terms.intersection(group.split()):
+            terms.update(group.split() + ["irrelevance", "网格/时间步"])
+    if "无关性" in terms or "独立性" in terms:
+        terms.update(" ".join(groups).split())
+
+    def matches(line):
+        folded = line.casefold()
+        return any(term in folded for term in terms)
+
+    hits = 0
+    skipped = 0
+    def scan(key, limit):
+        nonlocal hits, skipped
+        try:
+            path = safe(root, key)
+            if not path.is_file():
+                return
+            if path.stat().st_size > LIMIT:
+                skipped += 1
+                return
+            lines = path.read_text(encoding="utf-8-sig").splitlines()
+        except (OSError, ValueError):
+            skipped += 1
+            return
+        found = 0
+        for n, line in enumerate(lines, 1):
+            if matches(line):
+                if found < limit:
+                    print(json.dumps([key, n, line[:360]], ensure_ascii=False))
+                found += 1
+                hits += 1
+        if limit and found > limit:
+            print("MORE", key, found - limit)
+
+    if section:
+        name = SECTIONS[section]
+        scan(MEM + "/" + name, 20)
+        print("RECALL", name, "matching_lines", hits, "skipped", skipped,
+              "searched this section only; no match does not mean not done")
+        return 0
+    for doc in ["EVIDENCE.md", "DECISIONS.md", "PLAN.md", "BACKGROUND.md",
+                "MEMORY.md", latest, "RUNS.md", "PITFALLS.md", "handoffs/INDEX.md"]:
+        scan(MEM + "/" + doc, 8 if doc in SECTIONS.values() else 4)
+    for folder, pattern in [(MEM + "/handoffs", "[0-9]*.md"), ("02_handoff_memory", "*.md"), (".", "项目交接记忆*.md")]:
+        base = root if folder == "." else safe(root, folder)
+        if not base.is_dir():
+            continue
+        shown = 0
+        for p in sorted(base.glob(pattern), reverse=True):
+            before = hits
+            scan(p.relative_to(root).as_posix(), 1 if shown < 3 else 0)
+            shown += int(hits > before)
+    paths = sorted(k for k in state.get("files", {}) if k.lower().endswith((".md", ".pdf", ".html"))
+                   and not any(part in {"site-packages", "node_modules"} or part.startswith(".") for part in Path(k).parts) and matches(k) and not k.startswith(("02_handoff_memory/", MEM + "/")))
+    paths.sort(key=lambda k: ("archive" in k.casefold() or "归档" in k, len(Path(k).parts), k))
+    for key in paths[:12]:
+        print("BASELINE_PATH", json.dumps(key, ensure_ascii=False))
+    print("RECALL", "matching_lines", hits, "baseline_paths", len(paths), "skipped", skipped,
+          "unverified candidates only; no match does not mean not done")
+    return 0
+
+
+
+
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("action", choices=["token", "snapshot", "check", "save", "audit", "rollback"])
+    cli.add_argument("action", choices=["recall", "token", "snapshot", "check", "save", "audit", "rollback", "draft"])
     cli.add_argument("--root", type=Path, default=Path.cwd())
     cli.add_argument("--lane", help="explicit branch suffix, or '-' for shared LATEST")
     cli.add_argument("--watch", action="append", help="required path(s), comma separated")
@@ -386,11 +552,24 @@ def main():
     cli.add_argument("--reset-scope", action="store_true", help="clear stored watch/critical before adding")
     cli.add_argument("--critical-glob", dest="critical_globs", action="append")
     cli.add_argument("--strict", action="store_true")
+    cli.add_argument("--allow-paths", action="store_true", help="do not warn/block on local paths during save")
+    cli.add_argument("--out", type=Path, help="external draft output directory (required for draft)")
+    cli.add_argument("--mode", choices=["init", "handoff", "structure"], default="init")
+    cli.add_argument("--topic", default="handoff")
+    cli.add_argument("--research", action="store_true", help="also draft RUNS.md in init or structure")
+    cli.add_argument("--query", help="recall only, space-separated alternatives")
+    cli.add_argument("--section", choices=sorted(SECTIONS), help="limit recall to one long-term file")
     args = cli.parse_args()
-    if args.action != "save" and (args.put or args.expect or args.reset_scope or args.strict):
+    if args.section and args.action != "recall":
+        cli.error("--section requires recall")
+    if (args.action == "recall") != (args.query is not None):
+        cli.error("recall requires --query and only recall accepts it")
+    if args.action != "save" and (args.put or args.expect or args.reset_scope or args.strict or args.allow_paths):
         cli.error("write options require save")
     if args.action == "save" and not args.expect:
         cli.error("save requires --expect")
+    if args.action == "draft" and not args.out:
+        cli.error("draft requires --out")
     root = args.root.resolve(strict=True)
     if not root.is_dir():
         cli.error("root must be a project directory")
@@ -430,9 +609,13 @@ def main():
     if safe(mem, ".save.lock").exists():
         print("STATUS: BUSY (if interrupted before staging, run rollback to clear stale flag)")
         return 4
+    if args.action == "recall":
+        return recall(root, mem, latest, args.query, load_json(state) or {}, args.section)
     if args.action == "audit":
         return audit(mem, latest)
     rev = revision()
+    if args.action == "draft":
+        return generate_drafts(root, args.out, latest, rev, git, mode=args.mode, topic=args.topic, research=args.research)
     if args.action == "token":
         print(rev)
         return 0
@@ -440,6 +623,12 @@ def main():
         print("STATUS: CONFLICT")
         return 4
     old = load_json(state)
+    if args.action == "check":
+        print("LONG_TERM", *[name + ("=present" if safe(mem, name).is_file() else "=absent")
+                              for name in SECTIONS.values()])
+        evidence = safe(mem, "EVIDENCE.md")
+        print("EVIDENCE", "read EVIDENCE.md" if evidence.is_file() else "no index; search archives",
+              "before gap assessment use recall --root <project> --query <topic>")
     if args.action == "check" and old is None:
         print("STATUS: NO_BASELINE", latest, "TOKEN", rev)
         return 2
@@ -467,8 +656,9 @@ def main():
         return 0
     if args.action == "save":
         changes = prepare(mem, latest, args.put)
-        if inspect_drafts(changes) and args.strict:
-            print("STATUS: SENSITIVE_CONTENT")
+        secret_hits, path_hits = inspect_drafts(changes, allow_paths=args.allow_paths)
+        if args.strict and (secret_hits > 0 or (not args.allow_paths and path_hits > 0)):
+            print(f"STATUS: SENSITIVE_CONTENT secrets={secret_hits} paths={path_hits}")
             return 5
         for key, data in changes.items():
             if key in CORE + [latest]:

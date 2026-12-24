@@ -1,11 +1,13 @@
+# Project Memory Handoff
+
+**Resume a Codex project in a new conversation.** A handoff records the project background, plan, results and technical decisions in local Markdown files. When you resume, Codex checks what changed and finds the evidence behind earlier work.
+
+Ask “Have we already tested this?” to trace a result back to its report, check which version and conditions it covered, and decide what still needs testing. Works with Git repositories and ordinary folders.
+
 [![CI](https://github.com/Perbo-qaq/project-memory-handoff/actions/workflows/ci.yml/badge.svg)](https://github.com/Perbo-qaq/project-memory-handoff/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 [中文](README.md) | English
-
-# Project Memory Handoff
-
-A Codex skill for resuming research and engineering work across sessions. Markdown records keep decisions, pitfalls, open tasks and evidence together. A separate snapshot helps detect changes in Git repositories and ordinary folders.
 
 ## Install
 
@@ -21,7 +23,7 @@ Use the second command for a first install. Upgrade backs up the previous copy u
 
 ## Use
 
-Invoke `$project-memory-handoff` in Codex and specify the actual project directory. Ask to initialize memory, save progress, write a handoff, resume, or audit records. Optional RUNS.md and EVIDENCE.md templates connect results to their sources. Keep project records private.
+Invoke `$project-memory-handoff` in Codex and specify the actual project directory. Ask to initialize memory, save progress, write a handoff, resume, or audit records. Ask Codex to organize existing records into BACKGROUND.md, PLAN.md, EVIDENCE.md and DECISIONS.md. MEMORY.md indexes the project, handoffs/LATEST.md records recent progress, and RUNS.md optionally tracks experiments. Keep project records private.
 
 ## Checks and recovery
 
@@ -33,7 +35,7 @@ Invoke `$project-memory-handoff` in Codex and specify the actual project directo
 ## Test
 
 ```sh
-python -I -B -X utf8 tests/test_v2.py
+python -I -B -X utf8 -m unittest discover -s tests
 ```
 
 The 19 tests use temporary projects and simulated Slurm responses. See the [changelog](CHANGELOG.md) and [MIT license](LICENSE).

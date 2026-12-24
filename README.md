@@ -1,11 +1,15 @@
+# Project Memory Handoff
+
+**让 Codex 在新对话里接着做上次的项目。** 交班时，它把项目背景、研究规划、已完成成果和技术决策分别写入项目目录。接班时，它检查文件变化，找回上次做到哪一步、哪些方法已经试过，以及结论依据在哪里。
+
+例如，你可以问“上次做过这个验证吗？” Codex 可以沿着记录找到原始报告，说明当时检验了哪个版本、覆盖了哪些条件，帮你判断还需要补做什么。
+
+适用于长期开发、实验研究和工程计算。记录保存在本地 `.project-memory/`，使用 Markdown，可直接阅读和编辑。Git 仓库和普通文件夹都能用。
+
 [![CI](https://github.com/Perbo-qaq/project-memory-handoff/actions/workflows/ci.yml/badge.svg)](https://github.com/Perbo-qaq/project-memory-handoff/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 中文 | [English](README_EN.md)
-
-# Project Memory Handoff
-
-面向长周期研发与科研项目的 Codex 交接技能。当前版本为 **2.0.0**，支持 Git 仓库和普通文件夹。通过 Markdown 保存决策、失败经验与最近进度，用独立快照检查接班时哪些文件已变化。
 
 ## 安装
 
@@ -33,7 +37,18 @@ python install.py --upgrade
 | 接班 | 检查本地状态差异，核实当前任务和授权范围 |
 | 整理记忆 | 识别未核实项、超长文件和需要归档的记录 |
 
-科研项目可以选用 RUNS.md 登记实验或算例，用 EVIDENCE.md 追踪结论依据。旧版项目需先核实旧记录，再建立新版基线。
+## 长期记忆怎么查
+
+| 你想知道什么 | 记录位置 |
+|---|---|
+| 项目解决什么问题，范围是什么？ | `BACKGROUND.md` |
+| 下一步做什么，依赖哪些条件？ | `PLAN.md` |
+| 做过哪些验证，原始证据在哪里？ | `EVIDENCE.md` |
+| 当时为什么选这个方案？ | `DECISIONS.md` |
+
+`MEMORY.md` 提供导航，`handoffs/LATEST.md` 保存最近进度。还可以用 `RUNS.md` 登记实验或算例。
+
+已有项目可对 Codex 说“保留原记录，把长期记忆分成四册”。[迁移步骤](skills/project-memory-handoff/references/storage.md#分册迁移)说明如何核对旧资料、备份和保存。
 
 ## 校验范围与限制
 
@@ -45,7 +60,7 @@ python install.py --upgrade
 ## 测试
 
 ```sh
-python -I -B -X utf8 tests/test_v2.py
+python -I -B -X utf8 -m unittest discover -s tests
 ```
 
 19 项测试使用临时项目，需要 Git。覆盖内容变化、缺失基线、并发写入、历史备份、交接归档、分支记录和本机进程查询。Slurm 测试使用模拟返回值，不连接集群。

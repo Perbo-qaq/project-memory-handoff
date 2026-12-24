@@ -42,4 +42,4 @@ jobs:
           git config --global user.email "ci@example.com"
 
       - name: Run v2 regression tests
-        run: python -I -B -X utf8 tests/test_v2.py
+        run: python -I -B -X utf8 -m unittest discover -s tests
